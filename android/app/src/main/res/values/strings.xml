@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Peek &amp; Say</string>
+    <string name="title_activity_main">Peek &amp; Say</string>
+    <string name="package_name">com.privacyfirst.toddlervision</string>
+    <string name="custom_url_scheme">com.privacyfirst.toddlervision</string>
+</resources>
