@@ -13,7 +13,15 @@ import {
   unlockAudio,
 } from './services/audio';
 import { testGeminiApiKey } from './services/gemini';
-import { CROP_RATIO } from './services/imageUtils';
+import {
+  AUTO_SCAN_SCENE_CHANGE_SIMILARITY,
+  CROP_RATIO,
+  MIN_BRIGHTNESS,
+  computeGridMeanAbsDiff,
+  computeHashSimilarity,
+  sampleLiveSceneHash,
+  sampleMotionGrid,
+} from './services/imageUtils';
 import { clearRamFrameCache, runRecognitionPipeline } from './services/pipeline';
 import {
   clearApiKey,
@@ -37,6 +45,11 @@ import {
 const PARENT_LONG_PRESS_MS = 3000;
 const FEEDBACK_DISPLAY_MS = 1250;
 const REJECT_COOLDOWN_MS = 450;
+const AUTO_REJECT_COOLDOWN_MS = 1500;
+const AUTO_COOLDOWN_MS = 1500;
+const AUTO_SAMPLE_INTERVAL_MS = 250;
+const AUTO_HOLD_TARGET_MS = 2000;
+const STEADY_DIFF_THRESHOLD = 12;
 
 export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -47,6 +60,12 @@ export default function App() {
   const cardClearTimerRef = useRef<number | null>(null);
   const cooldownTimerRef = useRef<number | null>(null);
   const isLockedRef = useRef(false);
+
+  // Auto-hold steadiness & Table-Idle anti-waste refs (RAM-only, zero image persistence)
+  const prevMotionGridRef = useRef<Float32Array | null>(null);
+  const steadyMsRef = useRef(0);
+  const lastScannedHashRef = useRef<bigint | null>(null);
+  const awaitingSceneChangeRef = useRef(false);
 
   const [cameraState, setCameraState] = useState<'starting' | 'ready' | 'error'>('starting');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -70,15 +89,27 @@ export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isCooldown, setIsCooldown] = useState(false);
+  const [holdProgress, setHoldProgress] = useState(0);
   const [activeSpeechLang, setActiveSpeechLang] = useState<ActiveSpeechLang>(null);
   const [cardWord, setCardWord] = useState<DetectedWord | null>(null);
   const [cardLeaving, setCardLeaving] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackBadge>(null);
+  const [lastScanStatus, setLastScanStatus] = useState<string>('No scans yet');
 
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [isHoldingCorner, setIsHoldingCorner] = useState(false);
 
   const buttonDisabled = isProcessing || isSpeaking || isCooldown || cameraState !== 'ready';
+
+  const resetAutoHoldState = useCallback((clearSceneGuard = false) => {
+    prevMotionGridRef.current = null;
+    steadyMsRef.current = 0;
+    setHoldProgress(0);
+    if (clearSceneGuard) {
+      lastScannedHashRef.current = null;
+      awaitingSceneChangeRef.current = false;
+    }
+  }, []);
 
   const updateTargetRingSize = useCallback(() => {
     const video = videoRef.current;
@@ -88,11 +119,11 @@ export default function App() {
       setRingSizePx(Math.round(Math.min(vw, vh) * CROP_RATIO));
       return;
     }
-    // Account for `object-cover` scaling so the visual frame matches Stage 1's exact crop
+    // Account for `object-cover` scaling so the visual frame matches Stage 1's exact 75% crop
     const scale = Math.max(vw / video.videoWidth, vh / video.videoHeight);
     const cropSourcePx = Math.min(video.videoWidth, video.videoHeight) * CROP_RATIO;
     const renderedPx = Math.round(cropSourcePx * scale);
-    setRingSizePx(Math.max(120, Math.min(renderedPx, Math.min(vw, vh) - 32)));
+    setRingSizePx(Math.max(180, Math.min(renderedPx, Math.min(vw, vh) - 24)));
   }, []);
 
   const stopCamera = useCallback(() => {
@@ -109,6 +140,7 @@ export default function App() {
 
   const startCamera = useCallback(async () => {
     stopCamera();
+    resetAutoHoldState(true);
     setCameraState('starting');
     setCameraError(null);
 
@@ -142,7 +174,7 @@ export default function App() {
       setCameraState('error');
       setCameraError('Please allow camera access so Peek & Say can spot toys and objects.');
     }
-  }, [stopCamera, updateTargetRingSize]);
+  }, [resetAutoHoldState, stopCamera, updateTargetRingSize]);
 
   // Initial load: settings, runtime API key, local AI warm-up, camera, network listeners
   useEffect(() => {
@@ -159,7 +191,6 @@ export default function App() {
       if (mounted) setModelState(state);
     });
 
-    // Warm up MediaPipe BlazeFace + EfficientDet-Lite2 locally in RAM
     ensureVisionModelsLoaded().catch(() => {
       // Errors surface via modelState; Stage 2 fails closed if models aren't ready
     });
@@ -168,9 +199,11 @@ export default function App() {
 
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
+    const handleFirstTouch = () => unlockAudio();
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('resize', updateTargetRingSize);
+    window.addEventListener('pointerdown', handleFirstTouch, { passive: true });
 
     return () => {
       mounted = false;
@@ -179,6 +212,7 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('resize', updateTargetRingSize);
+      window.removeEventListener('pointerdown', handleFirstTouch);
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
       if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
       if (cardHideTimerRef.current) window.clearTimeout(cardHideTimerRef.current);
@@ -217,98 +251,218 @@ export default function App() {
     }, ms);
   }, []);
 
-  const handleShutterPress = useCallback(async () => {
-    const video = videoRef.current;
-    if (!video || isLockedRef.current || cameraState !== 'ready' || dashboardOpen) {
+  const executeRecognition = useCallback(
+    async (triggeredSceneHash: bigint | null) => {
+      const video = videoRef.current;
+      if (!video || isLockedRef.current || cameraState !== 'ready' || dashboardOpen) {
+        return;
+      }
+
+      isLockedRef.current = true;
+      steadyMsRef.current = 0;
+      setHoldProgress(0);
+      unlockAudio();
+      playSoftTapChime();
+
+      if (cardHideTimerRef.current) window.clearTimeout(cardHideTimerRef.current);
+      if (cardClearTimerRef.current) window.clearTimeout(cardClearTimerRef.current);
+      setCardWord(null);
+      setCardLeaving(false);
+      setFeedback(null);
+      setIsProcessing(true);
+
+      const isAuto = settings.scanMode === 'auto';
+
+      try {
+        const outcome = await runRecognitionPipeline({
+          video,
+          settings,
+          apiKey,
+          onUsageUpdate: (stats) => setUsage(stats),
+        });
+
+        setLastScanStatus(outcome.debugStatus);
+        setIsProcessing(false);
+
+        if (outcome.status === 'rejected_quality') {
+          const badge: FeedbackBadge = outcome.reason === 'too_dark' ? 'dark' : 'blurry';
+          playSoftRejectSound(badge);
+          showFeedback(badge);
+          if (isAuto && outcome.reason === 'too_dark' && triggeredSceneHash !== null) {
+            lastScannedHashRef.current = triggeredSceneHash;
+            awaitingSceneChangeRef.current = true;
+          }
+          scheduleCooldownUnlock(isAuto ? AUTO_REJECT_COOLDOWN_MS : REJECT_COOLDOWN_MS);
+          return;
+        }
+
+        if (outcome.status === 'rejected_privacy') {
+          playSoftRejectSound('privacy');
+          showFeedback('privacy');
+          if (isAuto && triggeredSceneHash !== null) {
+            lastScannedHashRef.current = triggeredSceneHash;
+            awaitingSceneChangeRef.current = true;
+          }
+          scheduleCooldownUnlock(isAuto ? AUTO_REJECT_COOLDOWN_MS : REJECT_COOLDOWN_MS);
+          return;
+        }
+
+        if (outcome.status === 'no_match') {
+          playSoftRejectSound('unclear');
+          if (outcome.reason === 'offline') {
+            showFeedback('offline');
+          } else if (outcome.reason === 'limit_reached') {
+            showFeedback('limit');
+          } else {
+            showFeedback('unclear');
+          }
+          if (isAuto && triggeredSceneHash !== null) {
+            lastScannedHashRef.current = triggeredSceneHash;
+            awaitingSceneChangeRef.current = true;
+          }
+          scheduleCooldownUnlock(isAuto ? AUTO_REJECT_COOLDOWN_MS : REJECT_COOLDOWN_MS);
+          return;
+        }
+
+        // Recognized (Stage 3, Stage 4, or Stage 5)
+        if (isAuto && triggeredSceneHash !== null) {
+          lastScannedHashRef.current = triggeredSceneHash;
+          awaitingSceneChangeRef.current = true;
+        }
+
+        setCardWord(outcome.word);
+        setCardLeaving(false);
+        setIsSpeaking(true);
+
+        await speakBilingualSequence(outcome.word, {
+          cocoKey: outcome.label,
+          settings,
+          apiKey,
+          onUsageUpdate: (stats) => setUsage(stats),
+          onActiveLangChange: (lang) => setActiveSpeechLang(lang),
+        });
+
+        setIsSpeaking(false);
+        setActiveSpeechLang(null);
+
+        // Cooldown: 1500ms in Auto-Hold mode (Table-Idle Guard), 1000ms in Manual mode
+        scheduleCooldownUnlock(isAuto ? AUTO_COOLDOWN_MS : BUTTON_COOLDOWN_MS);
+
+        // Overlay card stays visible until 1.5s after speech finishes, then fades out smoothly
+        cardHideTimerRef.current = window.setTimeout(() => {
+          setCardLeaving(true);
+          cardClearTimerRef.current = window.setTimeout(() => {
+            setCardWord(null);
+            setCardLeaving(false);
+          }, 320);
+        }, CARD_HOLD_AFTER_SPEECH_MS);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Pipeline error';
+        setLastScanStatus(`Error: ${message}`);
+        setIsProcessing(false);
+        setIsSpeaking(false);
+        setActiveSpeechLang(null);
+        playSoftRejectSound('unclear');
+        showFeedback('unclear');
+        if (isAuto && triggeredSceneHash !== null) {
+          lastScannedHashRef.current = triggeredSceneHash;
+          awaitingSceneChangeRef.current = true;
+        }
+        scheduleCooldownUnlock(isAuto ? AUTO_REJECT_COOLDOWN_MS : REJECT_COOLDOWN_MS);
+      }
+    },
+    [apiKey, cameraState, dashboardOpen, scheduleCooldownUnlock, settings, showFeedback],
+  );
+
+  // Keep latest callback ref so the 250ms interval never restarts on every speech tick
+  const executeRecognitionRef = useRef(executeRecognition);
+  useEffect(() => {
+    executeRecognitionRef.current = executeRecognition;
+  }, [executeRecognition]);
+
+  // 2-Second Steady Auto-Scan loop (default mode) with Table-Idle Anti-Waste Guard
+  useEffect(() => {
+    if (cameraState !== 'ready' || settings.scanMode !== 'auto' || dashboardOpen) {
+      resetAutoHoldState(settings.scanMode !== 'auto');
       return;
     }
 
-    isLockedRef.current = true;
-    unlockAudio();
-    playSoftTapChime();
-
-    // Clear any lingering overlay timers from an earlier cycle
-    if (cardHideTimerRef.current) window.clearTimeout(cardHideTimerRef.current);
-    if (cardClearTimerRef.current) window.clearTimeout(cardClearTimerRef.current);
-    setCardWord(null);
-    setCardLeaving(false);
-    setFeedback(null);
-    setIsProcessing(true);
-
-    try {
-      const outcome = await runRecognitionPipeline({
-        video,
-        settings,
-        apiKey,
-        onUsageUpdate: (stats) => setUsage(stats),
-      });
-
-      setIsProcessing(false);
-
-      if (outcome.status === 'rejected_quality') {
-        const badge: FeedbackBadge = outcome.reason === 'too_dark' ? 'dark' : 'blurry';
-        playSoftRejectSound(badge);
-        showFeedback(badge);
-        scheduleCooldownUnlock(REJECT_COOLDOWN_MS);
+    const timerId = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth <= 0 || video.videoHeight <= 0 || isLockedRef.current) {
+        prevMotionGridRef.current = null;
+        steadyMsRef.current = 0;
+        setHoldProgress((prev) => (prev === 0 ? prev : 0));
         return;
       }
 
-      if (outcome.status === 'rejected_privacy') {
-        playSoftRejectSound('privacy');
-        showFeedback('privacy');
-        scheduleCooldownUnlock(REJECT_COOLDOWN_MS);
+      let sample;
+      let liveHash: bigint;
+      try {
+        sample = sampleMotionGrid(video);
+        liveHash = sampleLiveSceneHash(video);
+      } catch {
         return;
       }
 
-      if (outcome.status === 'no_match') {
-        playSoftRejectSound('unclear');
-        if (outcome.reason === 'offline') {
-          showFeedback('offline');
-        } else if (outcome.reason === 'limit_reached') {
-          showFeedback('limit');
-        } else {
-          showFeedback('unclear');
+      // Table-Idle Protection: stay dormant until scene changes (dHash similarity < 80%)
+      if (awaitingSceneChangeRef.current && lastScannedHashRef.current !== null) {
+        const sim = computeHashSimilarity(liveHash, lastScannedHashRef.current);
+        if (sim >= AUTO_SCAN_SCENE_CHANGE_SIMILARITY) {
+          prevMotionGridRef.current = sample.grid;
+          steadyMsRef.current = 0;
+          setHoldProgress((prev) => (prev === 0 ? prev : 0));
+          return;
         }
-        scheduleCooldownUnlock(REJECT_COOLDOWN_MS);
+        // Significant scene change detected — re-arm auto-scan
+        awaitingSceneChangeRef.current = false;
+        steadyMsRef.current = 0;
+        prevMotionGridRef.current = sample.grid;
+        setHoldProgress(0);
         return;
       }
 
-      // Recognized (Stage 3, Stage 4, or Stage 5)
-      setCardWord(outcome.word);
-      setCardLeaving(false);
-      setIsSpeaking(true);
+      // Avoid auto-triggering when covered or face-down on a dark table
+      if (sample.avgBrightness < MIN_BRIGHTNESS) {
+        prevMotionGridRef.current = sample.grid;
+        steadyMsRef.current = 0;
+        setHoldProgress((prev) => (prev === 0 ? prev : 0));
+        return;
+      }
 
-      await speakBilingualSequence(outcome.word, {
-        cocoKey: outcome.label,
-        settings,
-        apiKey,
-        onUsageUpdate: (stats) => setUsage(stats),
-        onActiveLangChange: (lang) => setActiveSpeechLang(lang),
-      });
+      const prevGrid = prevMotionGridRef.current;
+      prevMotionGridRef.current = sample.grid;
+      if (!prevGrid) {
+        steadyMsRef.current = 0;
+        setHoldProgress(0);
+        return;
+      }
 
-      setIsSpeaking(false);
-      setActiveSpeechLang(null);
+      const diff = computeGridMeanAbsDiff(sample.grid, prevGrid);
+      if (diff <= STEADY_DIFF_THRESHOLD) {
+        steadyMsRef.current += AUTO_SAMPLE_INTERVAL_MS;
+        const nextProgress = Math.min(1, steadyMsRef.current / AUTO_HOLD_TARGET_MS);
+        setHoldProgress(nextProgress);
 
-      // Button unlocks 1.0s after TTS completion
-      scheduleCooldownUnlock(BUTTON_COOLDOWN_MS);
+        if (steadyMsRef.current >= AUTO_HOLD_TARGET_MS) {
+          steadyMsRef.current = 0;
+          setHoldProgress(0);
+          executeRecognitionRef.current(liveHash);
+        }
+      } else {
+        steadyMsRef.current = 0;
+        setHoldProgress((prev) => (prev === 0 ? prev : 0));
+      }
+    }, AUTO_SAMPLE_INTERVAL_MS);
 
-      // Overlay card stays visible until 1.5s after TTS completion, then fades out smoothly
-      cardHideTimerRef.current = window.setTimeout(() => {
-        setCardLeaving(true);
-        cardClearTimerRef.current = window.setTimeout(() => {
-          setCardWord(null);
-          setCardLeaving(false);
-        }, 320);
-      }, CARD_HOLD_AFTER_SPEECH_MS);
-    } catch {
-      setIsProcessing(false);
-      setIsSpeaking(false);
-      setActiveSpeechLang(null);
-      playSoftRejectSound('unclear');
-      showFeedback('unclear');
-      scheduleCooldownUnlock(REJECT_COOLDOWN_MS);
-    }
-  }, [apiKey, cameraState, dashboardOpen, scheduleCooldownUnlock, settings, showFeedback]);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [cameraState, dashboardOpen, resetAutoHoldState, settings.scanMode]);
+
+  const handleManualShutterPress = useCallback(() => {
+    executeRecognition(null);
+  }, [executeRecognition]);
 
   // Hidden 3-second long-press handler on top-left corner
   const startCornerLongPress = useCallback(() => {
@@ -330,10 +484,16 @@ export default function App() {
     setIsHoldingCorner(false);
   }, []);
 
-  const handleUpdateSettings = useCallback(async (next: AppSettings) => {
-    setSettings(next);
-    await saveSettings(next);
-  }, []);
+  const handleUpdateSettings = useCallback(
+    async (next: AppSettings) => {
+      setSettings(next);
+      if (next.scanMode !== settings.scanMode) {
+        resetAutoHoldState(true);
+      }
+      await saveSettings(next);
+    },
+    [resetAutoHoldState, settings.scanMode],
+  );
 
   const handleSaveApiKey = useCallback(async (rawKey: string) => {
     const saved = await saveApiKey(rawKey);
@@ -387,16 +547,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle center crop target ring matching Stage 1's 40% crop */}
+      {/* Large 75% center crop target ring with glowing 2s Auto-Hold progress border */}
       {cameraState === 'ready' && (
         <TargetRing
           sizePx={ringSizePx}
           isBusy={isProcessing || isSpeaking}
+          scanMode={settings.scanMode}
+          holdProgress={holdProgress}
           feedback={feedback}
         />
       )}
 
-      {/* Subtle top-right tiny offline pill (non-intrusive for parent glance) */}
+      {/* Subtle top-right tiny offline dot (non-intrusive for parent glance) */}
       {effectiveOffline && cameraState === 'ready' && (
         <div
           className="safe-area-top pointer-events-none fixed right-3 top-0 z-10"
@@ -460,13 +622,13 @@ export default function App() {
         />
       )}
 
-      {/* One large, high-contrast circular toddler shutter button */}
-      {cameraState === 'ready' && (
+      {/* Optional manual shutter button (hidden by default in Auto-Hold 2s mode) */}
+      {cameraState === 'ready' && settings.scanMode === 'manual' && (
         <ShutterButton
           disabled={buttonDisabled}
           isProcessing={isProcessing}
           isSpeaking={isSpeaking}
-          onPress={handleShutterPress}
+          onPress={handleManualShutterPress}
         />
       )}
 
@@ -483,6 +645,7 @@ export default function App() {
         usage={usage}
         modelState={modelState}
         isOnline={isOnline}
+        lastScanStatus={lastScanStatus}
       />
     </main>
   );

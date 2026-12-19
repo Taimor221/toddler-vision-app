@@ -41,10 +41,10 @@ export interface PipelineContext {
 }
 
 /**
- * Executes the exact 5-stage privacy-first, API-efficiency pipeline on button tap:
- *   Stage 1: Quality Gate (Local RAM — 40% center crop -> 320x320, brightness >= 25 & sharpness)
+ * Executes the exact 5-stage privacy-first, API-efficiency pipeline:
+ *   Stage 1: Quality Gate (Local RAM — 75% center crop -> 384x384, brightness >= 20 & 8x8 block sharpness)
  *   Stage 2: Face Privacy Gate (Local RAM — BlazeFace short-range, abort if any face)
- *   Stage 3: Local Object Recognition (0 cost — EfficientDet-Lite2, ignore person, conf >= 0.65)
+ *   Stage 3: Local Object Recognition (0 cost — EfficientDet-Lite2, ignore person, conf >= 0.55)
  *   Stage 4: Frame Deduplication (0 cost — 64-bit dHash, similarity >= 85% -> replay cached result)
  *   Stage 5: Ultra-Lean Gemini Fallback (online + key + Hybrid mode + under daily limit)
  */
@@ -58,11 +58,17 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
   const quality = evaluateFrameQuality(imageData);
 
   if (!quality.ok && quality.reason) {
+    const debugStatus =
+      quality.reason === 'too_dark'
+        ? `Rejected: Too dark (b=${Math.round(quality.brightness)})`
+        : `Rejected: Blurry (blocks=${quality.sharpBlocks}, max=${Math.round(quality.maxBlockSharpness)})`;
     return {
       status: 'rejected_quality',
       reason: quality.reason,
       brightness: quality.brightness,
       sharpness: quality.sharpness,
+      sharpBlocks: quality.sharpBlocks,
+      debugStatus,
     };
   }
 
@@ -78,6 +84,7 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     return {
       status: 'rejected_privacy',
       faceCount,
+      debugStatus: `Stage 2 Privacy: Face blocked (${faceCount})`,
     };
   }
 
@@ -96,6 +103,7 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
         word: entry,
         label: localMatch.label,
         score: localMatch.score,
+        debugStatus: `Stage 3 Local: ${localMatch.label} (${Math.round(localMatch.score * 100)}%)`,
       };
     }
   }
@@ -111,15 +119,18 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
       const updated = incrementCacheHits();
       onUsageUpdate(updated);
       if (lastCloudFrameCache.word) {
+        const name = lastCloudFrameCache.word.en || lastCloudFrameCache.word.ar;
         return {
           status: 'recognized',
           stage: 4,
           word: lastCloudFrameCache.word,
+          debugStatus: `Stage 4 Cache: ${name} (${Math.round(similarity * 100)}%)`,
         };
       }
       return {
         status: 'no_match',
         reason: 'cache_unclear',
+        debugStatus: `Stage 4 Cache: Unclear (${Math.round(similarity * 100)}%)`,
       };
     }
   }
@@ -128,24 +139,40 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
   // STAGE 5: Ultra-Lean Gemini Fallback
   // -------------------------------------------------------------------------
   if (settings.mode === 'offline') {
-    return { status: 'no_match', reason: 'offline' };
+    return {
+      status: 'no_match',
+      reason: 'offline',
+      debugStatus: 'Offline: Offline Mode selected',
+    };
   }
 
   const trimmedKey = apiKey.trim();
   if (!trimmedKey) {
-    return { status: 'no_match', reason: 'no_key' };
+    return {
+      status: 'no_match',
+      reason: 'no_key',
+      debugStatus: 'Offline: No API Key',
+    };
   }
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { status: 'no_match', reason: 'offline' };
+    return {
+      status: 'no_match',
+      reason: 'offline',
+      debugStatus: 'Offline: No Internet',
+    };
   }
 
   const usageBefore = getTodayUsage();
   if (usageBefore.cloudCalls >= settings.dailyLimit) {
-    return { status: 'no_match', reason: 'limit_reached' };
+    return {
+      status: 'no_match',
+      reason: 'limit_reached',
+      debugStatus: `Limit Reached: ${usageBefore.cloudCalls} / ${settings.dailyLimit}`,
+    };
   }
 
-  // Compress 320x320 center crop to JPEG quality 0.60 (automatically strips all EXIF metadata)
+  // Compress 384x384 center crop to JPEG quality 0.60 (automatically strips all EXIF metadata)
   const jpegBase64 = canvasToExifFreeJpegBase64(canvas, JPEG_QUALITY);
 
   // Increment daily counter strictly when dispatching the request to prevent cap overruns
@@ -155,10 +182,12 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
   const geminiRes = await identifyWithGemini(jpegBase64, trimmedKey);
 
   if (!geminiRes.ok) {
+    const statusLabel = geminiRes.status ? `HTTP ${geminiRes.status}` : 'Network';
     return {
       status: 'no_match',
       reason: geminiRes.kind,
-      detail: geminiRes.status ? `HTTP ${geminiRes.status}` : undefined,
+      detail: statusLabel,
+      debugStatus: `Gemini Error: ${statusLabel}`,
     };
   }
 
@@ -169,12 +198,18 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
   };
 
   if (!geminiRes.word) {
-    return { status: 'no_match', reason: 'unclear' };
+    return {
+      status: 'no_match',
+      reason: 'unclear',
+      debugStatus: 'Stage 5 Gemini: Unclear object',
+    };
   }
 
+  const name = geminiRes.word.en || geminiRes.word.ar;
   return {
     status: 'recognized',
     stage: 5,
     word: geminiRes.word,
+    debugStatus: `Stage 5 Gemini: ${name}`,
   };
 }

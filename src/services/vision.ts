@@ -2,9 +2,9 @@ import { FaceDetector, FilesetResolver, ObjectDetector } from '@mediapipe/tasks-
 import type { ModelLoadState } from '../types';
 import { CANVAS_SIZE } from './imageUtils';
 
-export const OBJECT_MIN_CONFIDENCE = 0.65;
+export const OBJECT_MIN_CONFIDENCE = 0.55;
 const FACE_MIN_CONFIDENCE = 0.45;
-const CENTER_MAX_DISTANCE_NORM = 0.35;
+const CENTER_MAX_DISTANCE_NORM = 0.42;
 
 let faceDetector: FaceDetector | null = null;
 let objectDetector: ObjectDetector | null = null;
@@ -153,8 +153,8 @@ export interface LocalObjectCandidate {
 }
 
 /**
- * Stage 3: Local COCO object detection on the 320x320 offscreen RAM canvas.
- * Ignores `person`, enforces confidence >= 0.65, and prefers centered objects.
+ * Stage 3: Local COCO object detection on the 384x384 offscreen RAM canvas.
+ * Ignores `person`, enforces confidence >= 0.55, and prefers centered objects.
  */
 export function detectCenterObject(
   canvas: HTMLCanvasElement,

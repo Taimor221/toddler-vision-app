@@ -34,6 +34,7 @@ interface ParentDashboardProps {
   usage: UsageStats;
   modelState: ModelLoadState;
   isOnline: boolean;
+  lastScanStatus: string;
 }
 
 const LANGUAGE_MODES: Array<{ value: LanguageMode; label: string }> = [
@@ -54,6 +55,7 @@ export function ParentDashboard({
   usage,
   modelState,
   isOnline,
+  lastScanStatus,
 }: ParentDashboardProps) {
   const [keyInput, setKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -221,6 +223,14 @@ export function ParentDashboard({
           </div>
         </div>
 
+        {/* Last Scan Status debug line (read-only) */}
+        <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px]">
+          <span className="shrink-0 font-semibold text-slate-400">Last Scan Status:</span>
+          <span className="truncate font-mono text-sky-200" title={lastScanStatus}>
+            {lastScanStatus}
+          </span>
+        </div>
+
         {/* Gemini API Key Input */}
         <section className="mt-5">
           <div className="flex items-center justify-between">
@@ -320,6 +330,35 @@ export function ParentDashboard({
               No key saved — automatically running in <strong>100% Offline Only</strong> mode (Stages 1–3).
             </p>
           )}
+        </section>
+
+        {/* Scan Trigger Mode */}
+        <section className="mt-5">
+          <p className="text-sm font-semibold text-slate-200">Scan Trigger</p>
+          <div className="mt-2 grid grid-cols-2 gap-2 rounded-2xl bg-slate-950 p-1.5">
+            <button
+              type="button"
+              onClick={() => onUpdateSettings({ ...settings, scanMode: 'auto' })}
+              className={`rounded-xl px-3 py-2 text-xs font-bold transition ${
+                settings.scanMode === 'auto'
+                  ? 'bg-amber-400 text-slate-950 shadow'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Auto-Hold 2s (Default)
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateSettings({ ...settings, scanMode: 'manual' })}
+              className={`rounded-xl px-3 py-2 text-xs font-bold transition ${
+                settings.scanMode === 'manual'
+                  ? 'bg-sky-500 text-slate-950 shadow'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Manual Button
+            </button>
+          </div>
         </section>
 
         {/* Hybrid vs Offline Toggle */}

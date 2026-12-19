@@ -66,7 +66,8 @@ function sanitizeSettings(raw: Partial<AppSettings> | null | undefined): AppSett
     : DEFAULT_SETTINGS.dailyLimit;
   const languageMode: LanguageMode =
     raw?.languageMode === 'ar' || raw?.languageMode === 'en' ? raw.languageMode : 'ar-en';
-  return { mode, dailyLimit, languageMode };
+  const scanMode = raw?.scanMode === 'manual' ? 'manual' : 'auto';
+  return { mode, dailyLimit, languageMode, scanMode };
 }
 
 export async function loadApiKey(): Promise<string> {

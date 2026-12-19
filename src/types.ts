@@ -2,6 +2,8 @@ export type LanguageMode = 'ar-en' | 'ar' | 'en';
 
 export type AppMode = 'hybrid' | 'offline';
 
+export type ScanMode = 'auto' | 'manual';
+
 export type DailyLimitOption = 10 | 25 | 40 | 100;
 
 export interface DetectedWord {
@@ -14,6 +16,7 @@ export interface AppSettings {
   mode: AppMode;
   dailyLimit: DailyLimitOption;
   languageMode: LanguageMode;
+  scanMode: ScanMode;
 }
 
 export interface UsageStats {
@@ -43,16 +46,20 @@ export type PipelineOutcome =
       word: DetectedWord;
       label?: string;
       score?: number;
+      debugStatus: string;
     }
   | {
       status: 'rejected_quality';
       reason: 'too_dark' | 'too_blurry';
       brightness: number;
       sharpness: number;
+      sharpBlocks: number;
+      debugStatus: string;
     }
   | {
       status: 'rejected_privacy';
       faceCount: number;
+      debugStatus: string;
     }
   | {
       status: 'no_match';
@@ -65,6 +72,7 @@ export type PipelineOutcome =
         | 'network_error'
         | 'api_error';
       detail?: string;
+      debugStatus: string;
     };
 
 export interface ModelLoadState {
@@ -81,4 +89,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mode: 'hybrid',
   dailyLimit: 40,
   languageMode: 'ar-en',
+  scanMode: 'auto',
 };
