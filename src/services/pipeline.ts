@@ -41,12 +41,15 @@ export interface PipelineContext {
 }
 
 /**
- * Executes the exact 5-stage privacy-first, API-efficiency pipeline:
- *   Stage 1: Quality Gate (Local RAM — 75% center crop -> 384x384, brightness >= 20 & 8x8 block sharpness)
+ * Cloud-First Smart Pipeline (keeps strict privacy & API efficiency guards):
+ *   Stage 1: Quality Gate (Local RAM — 75% center crop -> 448x448, brightness >= 20 & 8x8 block sharpness)
  *   Stage 2: Face Privacy Gate (Local RAM — BlazeFace short-range, abort if any face)
- *   Stage 3: Local Object Recognition (0 cost — EfficientDet-Lite2, ignore person, conf >= 0.55)
- *   Stage 4: Frame Deduplication (0 cost — 64-bit dHash, similarity >= 85% -> replay cached result)
- *   Stage 5: Ultra-Lean Gemini Fallback (online + key + Hybrid mode + under daily limit)
+ *   When Hybrid Mode + API key saved + online + under daily limit:
+ *     -> Stage 4 (Frame Deduplication `dHash` >= 85% -> replay cached result, 0 API calls)
+ *     -> Skip Stage 3 so local COCO misclassifications never hijack the result
+ *     -> Stage 5 (Gemini 2.5 Flash smart toddler prompt)
+ *   Otherwise (offline / no key / 100% Offline Only / daily limit reached):
+ *     -> Stage 3 (Local MediaPipe 79-word offline detector, ignore person, conf >= 0.55)
  */
 export async function runRecognitionPipeline(ctx: PipelineContext): Promise<PipelineOutcome> {
   const { video, settings, apiKey, onUsageUpdate } = ctx;
@@ -72,12 +75,12 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     };
   }
 
-  // Ensure local WASM + TFLite models are ready before Stages 2 & 3
+  // Ensure local WASM + TFLite models are ready before Stage 2 (fail-closed)
   await ensureVisionModelsLoaded();
 
   // -------------------------------------------------------------------------
   // STAGE 2: Face Privacy Gate (Local RAM)
-  // Fail-closed: if a face is detected, abort immediately before Stage 3/4/5.
+  // Fail-closed: if any face is detected, abort immediately before Stage 3/4/5.
   // -------------------------------------------------------------------------
   const faceCount = detectFacesInCanvas(canvas);
   if (faceCount > 0) {
@@ -88,8 +91,89 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     };
   }
 
+  // Evaluate whether Cloud-First Smart Mode can run
+  const trimmedKey = apiKey.trim();
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  const usageBefore = getTodayUsage();
+  const canUseCloud =
+    settings.mode === 'hybrid' &&
+    Boolean(trimmedKey) &&
+    isOnline &&
+    usageBefore.cloudCalls < settings.dailyLimit;
+
   // -------------------------------------------------------------------------
-  // STAGE 3: Local Object Recognition (0 API Calls)
+  // CLOUD-FIRST SMART PATH: Stage 4 (dHash Dedup) -> Stage 5 (Gemini 2.5 Flash)
+  // Skips Stage 3 so local COCO labels never override drawings/school bags/shapes.
+  // -------------------------------------------------------------------------
+  if (canUseCloud) {
+    const frameHash = computeDHash();
+    if (lastCloudFrameCache !== null) {
+      const similarity = computeHashSimilarity(frameHash, lastCloudFrameCache.hash);
+      if (similarity >= DEDUP_MIN_SIMILARITY) {
+        const updated = incrementCacheHits();
+        onUsageUpdate(updated);
+        if (lastCloudFrameCache.word) {
+          const name = lastCloudFrameCache.word.en || lastCloudFrameCache.word.ar;
+          return {
+            status: 'recognized',
+            stage: 4,
+            word: lastCloudFrameCache.word,
+            debugStatus: `Stage 4 Cache: ${name} (${Math.round(similarity * 100)}%)`,
+          };
+        }
+        return {
+          status: 'no_match',
+          reason: 'cache_unclear',
+          debugStatus: `Stage 4 Cache: Unclear (${Math.round(similarity * 100)}%)`,
+        };
+      }
+    }
+
+    // Compress 448x448 center crop to JPEG quality 0.65 (automatically strips all EXIF metadata)
+    const jpegBase64 = canvasToExifFreeJpegBase64(canvas, JPEG_QUALITY);
+
+    // Increment daily counter strictly when dispatching the request to prevent cap overruns
+    const usageAfter = incrementCloudCalls();
+    onUsageUpdate(usageAfter);
+
+    const geminiRes = await identifyWithGemini(jpegBase64, trimmedKey);
+
+    if (!geminiRes.ok) {
+      const statusLabel = geminiRes.status ? `HTTP ${geminiRes.status}` : 'Network';
+      return {
+        status: 'no_match',
+        reason: geminiRes.kind,
+        detail: statusLabel,
+        debugStatus: `Gemini Error: ${statusLabel}`,
+      };
+    }
+
+    // Cache only the 64-bit hash + text result in RAM (never the image)
+    lastCloudFrameCache = {
+      hash: frameHash,
+      word: geminiRes.word,
+    };
+
+    if (!geminiRes.word) {
+      return {
+        status: 'no_match',
+        reason: 'unclear',
+        debugStatus: 'Stage 5 Gemini: Unclear object',
+      };
+    }
+
+    const name = geminiRes.word.en || geminiRes.word.ar;
+    return {
+      status: 'recognized',
+      stage: 5,
+      word: geminiRes.word,
+      debugStatus: `Stage 5 Gemini: ${name}`,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // OFFLINE FALLBACK PATH: Stage 3 (Local MediaPipe 79-word ObjectDetector)
+  // Used automatically when offline, no key, Offline Mode, or daily limit reached.
   // -------------------------------------------------------------------------
   const localMatch = detectCenterObject(canvas, cocoLabelSet);
   if (localMatch) {
@@ -108,36 +192,6 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     }
   }
 
-  // -------------------------------------------------------------------------
-  // STAGE 4: Frame Deduplication (0 API Calls)
-  // Reuses grayscaleBuffer already populated in Stage 1 to compute 8x8 dHash.
-  // -------------------------------------------------------------------------
-  const frameHash = computeDHash();
-  if (lastCloudFrameCache !== null) {
-    const similarity = computeHashSimilarity(frameHash, lastCloudFrameCache.hash);
-    if (similarity >= DEDUP_MIN_SIMILARITY) {
-      const updated = incrementCacheHits();
-      onUsageUpdate(updated);
-      if (lastCloudFrameCache.word) {
-        const name = lastCloudFrameCache.word.en || lastCloudFrameCache.word.ar;
-        return {
-          status: 'recognized',
-          stage: 4,
-          word: lastCloudFrameCache.word,
-          debugStatus: `Stage 4 Cache: ${name} (${Math.round(similarity * 100)}%)`,
-        };
-      }
-      return {
-        status: 'no_match',
-        reason: 'cache_unclear',
-        debugStatus: `Stage 4 Cache: Unclear (${Math.round(similarity * 100)}%)`,
-      };
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // STAGE 5: Ultra-Lean Gemini Fallback
-  // -------------------------------------------------------------------------
   if (settings.mode === 'offline') {
     return {
       status: 'no_match',
@@ -146,7 +200,6 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     };
   }
 
-  const trimmedKey = apiKey.trim();
   if (!trimmedKey) {
     return {
       status: 'no_match',
@@ -155,7 +208,7 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     };
   }
 
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (!isOnline) {
     return {
       status: 'no_match',
       reason: 'offline',
@@ -163,53 +216,9 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     };
   }
 
-  const usageBefore = getTodayUsage();
-  if (usageBefore.cloudCalls >= settings.dailyLimit) {
-    return {
-      status: 'no_match',
-      reason: 'limit_reached',
-      debugStatus: `Limit Reached: ${usageBefore.cloudCalls} / ${settings.dailyLimit}`,
-    };
-  }
-
-  // Compress 384x384 center crop to JPEG quality 0.60 (automatically strips all EXIF metadata)
-  const jpegBase64 = canvasToExifFreeJpegBase64(canvas, JPEG_QUALITY);
-
-  // Increment daily counter strictly when dispatching the request to prevent cap overruns
-  const usageAfter = incrementCloudCalls();
-  onUsageUpdate(usageAfter);
-
-  const geminiRes = await identifyWithGemini(jpegBase64, trimmedKey);
-
-  if (!geminiRes.ok) {
-    const statusLabel = geminiRes.status ? `HTTP ${geminiRes.status}` : 'Network';
-    return {
-      status: 'no_match',
-      reason: geminiRes.kind,
-      detail: statusLabel,
-      debugStatus: `Gemini Error: ${statusLabel}`,
-    };
-  }
-
-  // Cache only the 64-bit hash + text result in RAM (never the image)
-  lastCloudFrameCache = {
-    hash: frameHash,
-    word: geminiRes.word,
-  };
-
-  if (!geminiRes.word) {
-    return {
-      status: 'no_match',
-      reason: 'unclear',
-      debugStatus: 'Stage 5 Gemini: Unclear object',
-    };
-  }
-
-  const name = geminiRes.word.en || geminiRes.word.ar;
   return {
-    status: 'recognized',
-    stage: 5,
-    word: geminiRes.word,
-    debugStatus: `Stage 5 Gemini: ${name}`,
+    status: 'no_match',
+    reason: 'limit_reached',
+    debugStatus: `Limit Reached: ${usageBefore.cloudCalls} / ${settings.dailyLimit}`,
   };
 }

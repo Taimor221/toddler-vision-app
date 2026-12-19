@@ -4,8 +4,8 @@ const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GEMINI_VISION_ENDPOINT = `${GEMINI_BASE}/gemini-2.5-flash:generateContent`;
 const GEMINI_TTS_ENDPOINT = `${GEMINI_BASE}/gemini-2.5-flash-preview-tts:generateContent`;
 
-const ULTRA_SHORT_PROMPT =
-  'Identify the main object. Return JSON: {"ar":"simple toddler Arabic word with Tashkeel","en":"simple English word","e":"1 emoji"}. If unclear, return {"ar":"","en":"","e":""}.';
+const SMART_TODDLER_PROMPT =
+  'Identify the main subject in the center for a 2-year-old child. Rules: 1) If pointing at a picture, drawing, or flashcard inside a book/screen, name the depicted item/animal/shape (NOT "book"). 2) Recognize geometric shapes (circle, square, triangle, star, heart), modern appliances (vacuum cleaner, fridge, bookshelf), school bags vs suitcases, and safe body parts (hand, foot, finger). 3) Return ONLY JSON: {"ar":"simple toddler Arabic name with full Tashkeel","en":"simple English name","e":"1 matching emoji"}. If completely unclear, return {"ar":"","en":"","e":""}.';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const TTS_TIMEOUT_MS = 12_000;
@@ -217,7 +217,7 @@ export async function testGeminiApiKey(rawKey: string): Promise<KeyTestResult> {
  * Stage 5: Ultra-lean Gemini 2.5 Flash REST call.
  * - Accepts any opaque non-empty API key (e.g. `AQ.` or `AIza`).
  * - Uses `x-goog-api-key` header ONLY (never query string or Bearer token).
- * - Strictly caps tokens: `maxOutputTokens: 45`, `thinkingBudget: 0`, `responseMimeType: "application/json"`.
+ * - Strictly caps tokens: `maxOutputTokens: 60`, `thinkingBudget: 0`, `responseMimeType: "application/json"`.
  */
 export async function identifyWithGemini(
   jpegBase64: string,
@@ -246,13 +246,13 @@ export async function identifyWithGemini(
                 },
               },
               {
-                text: ULTRA_SHORT_PROMPT,
+                text: SMART_TODDLER_PROMPT,
               },
             ],
           },
         ],
         generationConfig: {
-          maxOutputTokens: 45,
+          maxOutputTokens: 60,
           thinkingConfig: {
             thinkingBudget: 0,
           },

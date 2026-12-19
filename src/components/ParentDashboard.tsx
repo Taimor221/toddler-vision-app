@@ -388,10 +388,16 @@ export function ParentDashboard({
               100% Offline Only
             </button>
           </div>
-          {effectiveOffline && settings.mode === 'hybrid' && (
+          {effectiveOffline && settings.mode === 'hybrid' ? (
             <p className="mt-1.5 text-[11px] text-slate-400">
               Effective mode right now: Offline Only (until a key is saved).
             </p>
+          ) : (
+            settings.mode === 'hybrid' && (
+              <p className="mt-1.5 text-[11px] text-slate-400">
+                Cloud-First when online &amp; under limit; Stage 3 local 79-word AI runs offline.
+              </p>
+            )
           )}
         </section>
 

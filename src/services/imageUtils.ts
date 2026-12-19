@@ -1,12 +1,12 @@
 export const CROP_RATIO = 0.75;
-export const CANVAS_SIZE = 384;
+export const CANVAS_SIZE = 448;
 export const MIN_BRIGHTNESS = 20;
 export const SHARP_GRID_SIZE = 8;
 export const MIN_BLOCK_SHARPNESS = 18;
 export const MIN_SHARP_BLOCKS = 2;
 export const DEDUP_MIN_SIMILARITY = 0.85;
 export const AUTO_SCAN_SCENE_CHANGE_SIMILARITY = 0.8;
-export const JPEG_QUALITY = 0.6;
+export const JPEG_QUALITY = 0.65;
 
 let reusableCanvas: HTMLCanvasElement | null = null;
 let reusableCtx: CanvasRenderingContext2D | null = null;
@@ -17,7 +17,7 @@ let motionCtx: CanvasRenderingContext2D | null = null;
 let sceneHashCanvas: HTMLCanvasElement | null = null;
 let sceneHashCtx: CanvasRenderingContext2D | null = null;
 
-// Reusable grayscale buffer (384 * 384) to keep GC & RAM overhead minimal
+// Reusable grayscale buffer (448 * 448) to keep GC & RAM overhead minimal
 const grayscaleBuffer = new Float32Array(CANVAS_SIZE * CANVAS_SIZE);
 
 export function getOffscreenCanvas(): {
@@ -88,7 +88,7 @@ function getCenterCropRect(video: HTMLVideoElement): {
 }
 
 /**
- * Captures the centered 75% square crop of the video frame onto the 384x384 offscreen RAM canvas.
+ * Captures the centered 75% square crop of the video frame onto the 448x448 offscreen RAM canvas.
  * Frames NEVER leave RAM or touch disk/IndexedDB/gallery.
  */
 export function captureCenterCrop(video: HTMLVideoElement): {
@@ -176,7 +176,7 @@ export interface QualityMetrics {
 /**
  * Stage 1 Quality Gate:
  * - Rejects if average brightness (BT.601 luma) < 20.
- * - Divides the 384x384 crop into an 8x8 grid (64 blocks of 48x48px) and computes
+ * - Divides the 448x448 crop into an 8x8 grid (64 blocks of 56x56px) and computes
  *   per-block Laplacian variance. Accepts if at least 2 blocks have variance >= 18,
  *   avoiding false rejects for thin objects (e.g. pencils) on smooth walls/floors.
  */
@@ -197,7 +197,7 @@ export function evaluateFrameQuality(imageData: ImageData): QualityMetrics {
   const brightness = lumaSum / totalPixels;
 
   const blockCount = SHARP_GRID_SIZE * SHARP_GRID_SIZE;
-  const blockSize = CANVAS_SIZE / SHARP_GRID_SIZE; // 48px
+  const blockSize = CANVAS_SIZE / SHARP_GRID_SIZE; // 56px
   const blockLapSum = new Float64Array(blockCount);
   const blockLapSqSum = new Float64Array(blockCount);
   const blockPixelCount = new Uint32Array(blockCount);
@@ -327,7 +327,7 @@ export function computeHashSimilarity(a: bigint, b: bigint): number {
 }
 
 /**
- * Compresses the 384x384 center-cropped canvas to JPEG (quality 0.60).
+ * Compresses the 448x448 center-cropped canvas to JPEG (quality 0.65).
  * Re-encoding from raw canvas pixels automatically strips all EXIF metadata.
  */
 export function canvasToExifFreeJpegBase64(

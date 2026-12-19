@@ -22,7 +22,7 @@
   "bear": { "ar": "دُبٌّ", "en": "Bear", "e": "🐻" },
   "zebra": { "ar": "حِمَارٌ وَحْشِيٌّ", "en": "Zebra", "e": "🦓" },
   "giraffe": { "ar": "زَرَافَةٌ", "en": "Giraffe", "e": "🦒" },
-  "backpack": { "ar": "حَقِيبَةُ ظَهْرٍ", "en": "Backpack", "e": "🎒" },
+  "backpack": { "ar": "حَقِيبَةٌ مَدْرَسِيَّةٌ", "en": "School bag", "e": "🎒" },
   "umbrella": { "ar": "مِظَلَّةٌ", "en": "Umbrella", "e": "☂️" },
   "handbag": { "ar": "حَقِيبَةٌ", "en": "Bag", "e": "👜" },
   "tie": { "ar": "رَبْطَةُ عُنُقٍ", "en": "Tie", "e": "👔" },

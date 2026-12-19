@@ -153,7 +153,7 @@ export interface LocalObjectCandidate {
 }
 
 /**
- * Stage 3: Local COCO object detection on the 384x384 offscreen RAM canvas.
+ * Stage 3: Local COCO object detection on the 448x448 offscreen RAM canvas.
  * Ignores `person`, enforces confidence >= 0.55, and prefers centered objects.
  */
 export function detectCenterObject(
