@@ -224,11 +224,9 @@ export function ParentDashboard({
         </div>
 
         {/* Last Scan Status debug line (read-only) */}
-        <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px]">
-          <span className="shrink-0 font-semibold text-slate-400">Last Scan Status:</span>
-          <span className="truncate font-mono text-sky-200" title={lastScanStatus}>
-            {lastScanStatus}
-          </span>
+        <div className="mt-3 flex flex-col gap-1 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px]">
+          <span className="font-semibold text-slate-400">Last Scan Status:</span>
+          <span className="break-words font-mono text-sky-200">{lastScanStatus}</span>
         </div>
 
         {/* Gemini API Key Input */}

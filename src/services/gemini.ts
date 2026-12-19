@@ -1,7 +1,7 @@
 import type { DetectedWord } from '../types';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const GEMINI_VISION_ENDPOINT = `${GEMINI_BASE}/gemini-2.5-flash:generateContent`;
+const GEMINI_VISION_ENDPOINT = `${GEMINI_BASE}/gemini-3.5-flash-lite:generateContent`;
 const GEMINI_TTS_ENDPOINT = `${GEMINI_BASE}/gemini-2.5-flash-preview-tts:generateContent`;
 
 const SMART_TODDLER_PROMPT =
@@ -33,7 +33,7 @@ interface GeminiResponsePayload {
 
 export type GeminiResult =
   | { ok: true; word: DetectedWord | null }
-  | { ok: false; kind: 'network_error' | 'api_error'; status?: number };
+  | { ok: false; kind: 'network_error' | 'api_error'; status?: number; message: string };
 
 export interface KeyTestResult {
   ok: boolean;
@@ -172,9 +172,6 @@ export async function testGeminiApiKey(rawKey: string): Promise<KeyTestResult> {
         ],
         generationConfig: {
           maxOutputTokens: 5,
-          thinkingConfig: {
-            thinkingBudget: 0,
-          },
         },
       }),
     });
@@ -214,10 +211,10 @@ export async function testGeminiApiKey(rawKey: string): Promise<KeyTestResult> {
 }
 
 /**
- * Stage 5: Ultra-lean Gemini 2.5 Flash REST call.
+ * Stage 5: Ultra-lean Gemini 3.5 Flash-Lite REST call.
  * - Accepts any opaque non-empty API key (e.g. `AQ.` or `AIza`).
  * - Uses `x-goog-api-key` header ONLY (never query string or Bearer token).
- * - Strictly caps tokens: `maxOutputTokens: 60`, `thinkingBudget: 0`, `responseMimeType: "application/json"`.
+ * - Uses standard `maxOutputTokens: 150` and `responseMimeType: "application/json"`.
  */
 export async function identifyWithGemini(
   jpegBase64: string,
@@ -252,25 +249,40 @@ export async function identifyWithGemini(
           },
         ],
         generationConfig: {
-          maxOutputTokens: 60,
-          thinkingConfig: {
-            thinkingBudget: 0,
-          },
+          maxOutputTokens: 150,
           responseMimeType: 'application/json',
         },
       }),
     });
 
     if (!response.ok) {
-      return { ok: false, kind: 'api_error', status: response.status };
+      let detail = response.statusText || 'Request failed';
+      try {
+        const errPayload = (await response.json()) as GeminiResponsePayload;
+        if (errPayload.error?.message) {
+          detail = sanitizeErrorText(errPayload.error.message, trimmedKey);
+        }
+      } catch {
+        // Keep statusText fallback
+      }
+      return {
+        ok: false,
+        kind: 'api_error',
+        status: response.status,
+        message: `HTTP ${response.status}: ${detail}`,
+      };
     }
 
     const payload = (await response.json()) as GeminiResponsePayload;
     const text = payload.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
     const word = parseWordJson(text);
     return { ok: true, word };
-  } catch {
-    return { ok: false, kind: 'network_error' };
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'Request timed out (10s)'
+        : 'Network error';
+    return { ok: false, kind: 'network_error', message: msg };
   } finally {
     window.clearTimeout(timeoutId);
   }

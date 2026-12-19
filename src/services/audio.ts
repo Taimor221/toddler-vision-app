@@ -29,6 +29,7 @@ for (const [key, word] of Object.entries(cocoDictionary)) {
 
 let audioCtx: AudioContext | null = null;
 let sharedAudioEl: HTMLAudioElement | null = null;
+let cloudTtsUnavailable = false;
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -346,19 +347,26 @@ async function playWordAudio(
   }
 
   // Priority 3: Gemini Cloud Neural TTS (cached for future offline playback)
+  // On HTTP 404 or any error, fail silently and immediately fall back to offline device TTS.
   const trimmedKey = opts.apiKey.trim();
   const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
-  if (opts.settings.mode === 'hybrid' && trimmedKey && isOnline) {
+  if (!cloudTtsUnavailable && opts.settings.mode === 'hybrid' && trimmedKey && isOnline) {
     const usageBefore = getTodayUsage();
     if (usageBefore.cloudCalls < opts.settings.dailyLimit) {
       const usageAfter = incrementCloudCalls();
       opts.onUsageUpdate(usageAfter);
 
-      const ttsResult = await synthesizeWithGeminiTts(cleaned, lang, trimmedKey);
-      if (ttsResult.ok) {
-        await setCachedWordAudio(lang, cleaned, ttsResult.blob);
-        const playedCloud = await playAudioBlobWithFallback(ttsResult.blob);
-        if (playedCloud) return;
+      try {
+        const ttsResult = await synthesizeWithGeminiTts(cleaned, lang, trimmedKey);
+        if (ttsResult.ok) {
+          await setCachedWordAudio(lang, cleaned, ttsResult.blob);
+          const playedCloud = await playAudioBlobWithFallback(ttsResult.blob);
+          if (playedCloud) return;
+        } else if (ttsResult.status === 404) {
+          cloudTtsUnavailable = true;
+        }
+      } catch {
+        // Silent fallback to offline device TTS
       }
     }
   }

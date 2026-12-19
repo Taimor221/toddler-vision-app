@@ -139,12 +139,28 @@ export async function runRecognitionPipeline(ctx: PipelineContext): Promise<Pipe
     const geminiRes = await identifyWithGemini(jpegBase64, trimmedKey);
 
     if (!geminiRes.ok) {
-      const statusLabel = geminiRes.status ? `HTTP ${geminiRes.status}` : 'Network';
+      // Automatic fallback to Stage 3 local MediaPipe ObjectDetector so the child never gets stuck on `?`
+      const fallbackMatch = detectCenterObject(canvas, cocoLabelSet);
+      if (fallbackMatch) {
+        const entry = cocoDictionary[fallbackMatch.label];
+        if (entry) {
+          const updated = incrementLocalModelHits();
+          onUsageUpdate(updated);
+          return {
+            status: 'recognized',
+            stage: 3,
+            word: entry,
+            label: fallbackMatch.label,
+            score: fallbackMatch.score,
+            debugStatus: `Stage 3 Fallback (${geminiRes.message}) -> ${fallbackMatch.label}`,
+          };
+        }
+      }
       return {
         status: 'no_match',
         reason: geminiRes.kind,
-        detail: statusLabel,
-        debugStatus: `Gemini Error: ${statusLabel}`,
+        detail: geminiRes.message,
+        debugStatus: `Gemini Error: ${geminiRes.message}`,
       };
     }
 
